@@ -233,8 +233,19 @@ class SDAttendanceTracker:
         if not text:
             return records
 
+        # Ord som INTE är giltiga förnamn - filtrera bort dessa
+        INVALID_FIRST_NAMES = {
+            'Reservationer', 'Reservation', 'Yrkanden', 'Yrkande',
+            'Sammanfattning', 'Beslut', 'Protokoll', 'Bilaga',
+            'Ärendet', 'Ärende', 'Motion', 'Motioner', 'Interpellation',
+            'Ekonomichef', 'Regiondirektör', 'Ordförande', 'Sekreterare',
+            'Från', 'Till', 'Med', 'Vid', 'För', 'Enligt', 'Efter',
+            'Beslutsunderlag', 'Bakgrund', 'Förslag', 'Paragrafen',
+            'Tjänstgörande', 'Närvarande', 'Frånvarande', 'Övriga',
+            'Ledamöter', 'Ersättare', 'Justerande', 'Valkrets'
+        }
+
         # Hitta närvarodelen - sök efter "Företas upprop" och ta allt fram till "Paragrafen är justerad"
-        # eller nästa paragraf (§ 74 eller liknande)
         attendance_section = ""
 
         # Försök hitta uppropsdelen - ta en stor del av texten efter uppropet
@@ -247,27 +258,62 @@ class SDAttendanceTracker:
         if upprop_match:
             attendance_section = upprop_match.group(0)
         else:
-            # Försök hitta baserat på "Valkrets" som indikerar uppropsdelen
-            valkrets_match = re.search(
-                r'Valkrets.*?(?=§\s*\d+\s+[A-ZÅÄÖ])',
+            # Försök hitta baserat på "Tjänstgörande" följt av ledamöter
+            tjg_match = re.search(
+                r'Tjänstgörande\s+ledamöter.*?(?=§\s*\d+\s+[A-ZÅÄÖ]|Sammanträdets\s+avslutning)',
                 text,
                 re.IGNORECASE | re.DOTALL
             )
-            if valkrets_match:
-                attendance_section = valkrets_match.group(0)
+            if tjg_match:
+                attendance_section = tjg_match.group(0)
             else:
-                # Ta de första 10000 tecken som backup
-                attendance_section = text[:10000]
+                # Försök hitta baserat på "Valkrets" som indikerar uppropsdelen
+                valkrets_match = re.search(
+                    r'Valkrets.*?(?=§\s*\d+\s+[A-ZÅÄÖ])',
+                    text,
+                    re.IGNORECASE | re.DOTALL
+                )
+                if valkrets_match:
+                    attendance_section = valkrets_match.group(0)
+                else:
+                    # Ta de första 8000 tecken som backup (begränsat för att undvika false positives)
+                    attendance_section = text[:8000]
 
         # Hitta alla SD-ledamöter i närvarodelen
-        # Format: "Namn Efternamn (SD)" eller "Namn Efternamn (SD) §§ X-Y"
-        sd_pattern = r'([A-ZÅÄÖ][a-zåäö]+(?:\s+[A-ZÅÄÖ][a-zåäö]+)+)\s*\(SD\)(?:\s*§§?\s*([\d\-–,\s]+))?'
+        # Striktare regex: Förnamn Efternamn (SD) - max 4 ord i namnet
+        # Efternamnet får INTE sluta på 's' (undvik genitiv som "Murmans")
+        sd_pattern = r'(?<![A-ZÅÄÖa-zåäö])([A-ZÅÄÖ][a-zåäö]+(?:\s+[A-ZÅÄÖ][a-zåäö]+){1,3})\s*\(SD\)(?:\s*§§?\s*([\d\-–,\s]+))?'
 
         seen_names = set()
         for match in re.finditer(sd_pattern, attendance_section):
             name = match.group(1).strip()
             # Normalisera namn - ta bort extra whitespace och radbrytningar
             name = ' '.join(name.split())
+
+            # Dela upp namnet i delar
+            name_parts = name.split()
+
+            # Validera namnet
+            if len(name_parts) < 2:
+                continue  # Måste ha minst förnamn + efternamn
+
+            first_name = name_parts[0]
+            last_name = name_parts[-1]
+
+            # Filtrera bort ogiltiga förnamn
+            if first_name in INVALID_FIRST_NAMES:
+                continue
+
+            # Filtrera bort genitiv-former (namn som slutar på 's' efter ett namn)
+            # T.ex. "Jan Murmans" -> ogiltigt, men "Thomas" är OK som förnamn
+            if last_name.endswith('s') and len(last_name) > 3:
+                # Kolla om det ser ut som genitiv (efternamn som normalt inte slutar på s)
+                base_name = last_name[:-1]
+                if base_name[0].isupper() and base_name[1:].islower():
+                    # Troligtvis genitiv - hoppa över
+                    # Men tillåt namn som faktiskt slutar på 's' som "Persson", "Hansson" etc
+                    if not any(last_name.endswith(suffix) for suffix in ['sson', 'ssons', 'berg', 'bergs', 'lund', 'lunds', 'ström', 'ströms', 'qvist', 'qvists', 'kvist', 'kvists', 'gren', 'grens', 'man', 'mans']):
+                        continue
 
             # Undvik dubbletter
             if name in seen_names:
